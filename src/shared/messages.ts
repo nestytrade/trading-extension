@@ -391,6 +391,8 @@ export const RequestSchema = z.discriminatedUnion('type', [
       to: AddressSchema,
       token: AddressSchema.optional(),
       amount: Decimal,
+      /** Max on native: the whole balance less its exact fee, worked out when sending. */
+      all: z.literal(true).optional(),
       password: Password.optional(),
     })
     .strict(),

@@ -59,6 +59,8 @@ export function Send({
   const [asset, setAsset] = useState<string>(initialToken ?? NATIVE);
   const [to, setTo] = useState('');
   const [amount, setAmount] = useState('');
+  /** Max on an EVM chain's coin: the engine sends the whole balance less its exact fee. */
+  const [all, setAll] = useState(false);
   const [portfolio, setPortfolio] = useState<Portfolio | null>(null);
   const [prep, setPrep] = useState<SendPrep | null>(null);
   const [check, setCheck] = useState<RecipientCheck | null>(null);
@@ -103,6 +105,7 @@ export function Send({
 
   useEffect(() => {
     setPrep(null);
+    setAll(false);
     if (!wallet) return;
     const token = asset !== NATIVE ? asset : undefined;
     const req = sol
@@ -310,7 +313,7 @@ export function Send({
           walletId,
           to: toAddr as Address,
           amount: parsed,
-          ...(token ? { token: token as Address } : {}),
+          ...(token ? { token: token as Address } : all ? { all: true as const } : {}),
           ...pw,
         });
     setBusy(false);
@@ -452,7 +455,11 @@ export function Send({
                 type="button"
                 class="link"
                 disabled={!max}
-                onClick={() => max !== null && setAmount(formatUnits(max, decimals))}
+                onClick={() => {
+                  if (max === null) return;
+                  setAmount(formatUnits(max, decimals));
+                  setAll(!sol && asset === NATIVE);
+                }}
               >
                 Max
               </button>
@@ -463,7 +470,10 @@ export function Send({
               inputMode="decimal"
               placeholder="0.0"
               value={amount}
-              onInput={(e) => setAmount(e.currentTarget.value)}
+              onInput={(e) => {
+                setAmount(e.currentTarget.value);
+                setAll(false);
+              }}
             />
             <p class={tooMuch || strands ? 'error' : 'hint'}>
               {tooMuch

@@ -17,7 +17,7 @@ type Mode = 'distribute' | 'collect';
 /**
  * Move native funds between your own wallets. Distribute: one wallet sends the same
  * amount to each selected wallet. Collect: the selected wallets send everything into one
- * wallet, minus a gas reserve on EVM chains (Solana wallets are left empty). The one
+ * wallet, less each transfer's own fee worked out exactly, so they are left empty. The one
  * wallet starts as the default wallet. Each network lists the wallets with an address on it.
  */
 export function Transfers({

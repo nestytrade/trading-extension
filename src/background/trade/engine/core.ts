@@ -34,6 +34,7 @@ import type { Vault } from '../../vault/vault';
 import type { AggregatorCheck } from '../aggregator-check';
 import { readTokenBalances } from '../../balances';
 import { bumpFees, staticGas, type FeeCache, type Fees, type GasKind } from '../fees';
+import { opStackL1Fee, sweepFees } from '../sweep';
 import { ReadAhead } from '../read-ahead';
 import type { NonceManager } from '../nonce';
 import type { PriceService } from '../prices';
@@ -125,6 +126,8 @@ interface SentTx {
   fundingAsset?: Address | undefined;
   maxApproval?: bigint | undefined;
   rules?: ValidationContext['extraContracts'];
+  /** The whole balance went out: a speed-up takes its higher fee out of the amount. */
+  sweep?: boolean;
   sentAt: number;
 }
 
@@ -508,6 +511,11 @@ export class EngineCore {
       vctx: ValidationContext;
       kind: GasKind;
       simulate: boolean;
+      /**
+       * Gas limit and fees worked out already, for a transfer of the whole balance (amount +
+       * fee = balance). Signed as given: no simulation, static limit or fresh fees.
+       */
+      exact?: { gas: bigint; fees: Fees; sweep: boolean };
       /** How the transaction was built, for a signer that checks it again (the website's). */
       purpose?: TxPurpose;
       /**
@@ -530,11 +538,11 @@ export class EngineCore {
 
     const client = this.d.client(p.chain, p.cs);
     const tCheck = this.d.now();
-    let gas = staticGas(p.chain, p.kind);
+    let gas = p.exact?.gas ?? staticGas(p.chain, p.kind);
     // The gate and the simulation are independent round trips: run them together.
     const [check, sim] = await Promise.all([
       p.gate ?? null,
-      p.simulate
+      p.simulate && !p.exact
         ? client
             .estimateGas({
               account: p.wallet.address,
@@ -554,7 +562,7 @@ export class EngineCore {
     // simulation failed, only the value itself is checked, so an unfunded wallet still
     // gets the clearer reason.
     let refusal = check?.(sim && 'err' in sim ? 0n : gas) ?? null;
-    if (refusal && check && !sim) {
+    if (refusal && check && !sim && !p.exact) {
       // Simulation is off, so `gas` is the static worst case. Measure the real limit
       // before refusing: one extra round trip, only for wallets near empty.
       const est = await client
@@ -580,8 +588,8 @@ export class EngineCore {
 
     const preset = effectivePreset(p.cs);
     try {
-      const fees = await this.d.fees.fees(p.chain, client, preset, this.d.now());
-      if (!sim && p.chain.feeModel === 'arbitrum') {
+      const fees = p.exact?.fees ?? (await this.d.fees.fees(p.chain, client, preset, this.d.now()));
+      if (!sim && !p.exact && p.chain.feeModel === 'arbitrum') {
         // Not simulated (an approval right behind a buy, or a sell behind its approval): the
         // static limit is a worst case, and the node refuses any transaction whose limit ×
         // max fee exceeds the balance. Cap it at what the wallet covers; real use is far less.
@@ -650,6 +658,7 @@ export class EngineCore {
         fundingAsset: p.vctx.fundingAsset,
         maxApproval: p.vctx.maxApproval,
         rules: p.vctx.extraContracts,
+        ...(p.exact?.sweep ? { sweep: true } : {}),
         sentAt: this.d.now(),
       });
       this.update(st);
@@ -821,16 +830,34 @@ export class EngineCore {
     const { chain, cs, gs, ctx } = await this.context(sent.chainId);
     const preset = effectivePreset(cs);
     const floor = await this.d.fees.fees(chain, ctx.client, preset, this.d.now());
-    const fees = bumpFees(sent.fees, floor);
+    let fees = bumpFees(sent.fees, floor);
     const own = (await this.d.vault.listAccounts()).filter(hasEvm).map((a) => a.address);
     const nativeUsd = await this.d.prices.nativeUsd(ctx);
-    const tx: TxDraft = mode === 'cancel' ? { to: sent.from, data: '0x', value: 0n } : sent.tx;
+    let tx: TxDraft = mode === 'cancel' ? { to: sent.from, data: '0x', value: 0n } : sent.tx;
     const gas = mode === 'cancel' ? staticGas(chain, 'transfer') : sent.gas;
+    const resweep = mode === 'speedUp' && !!sent.sweep;
+    if (resweep) {
+      // The whole balance went out (still there while pending): the higher fee comes out of
+      // the amount, priced the way the sweep was (on EIP-1559 chains both parts stay equal).
+      const base = await this.d.fees.baseFee(chain, ctx.client, this.d.now());
+      fees = bumpFees(sent.fees, sweepFees(chain, base, preset));
+      let value = (await ctx.client.getBalance({ address: sent.from })) - gas * fees.maxFeePerGas;
+      if (chain.l1Fee === 'op-stack' && value > 0n)
+        value -= await opStackL1Fee(ctx.client, chain.id, { to: sent.tx.to, value, gas, fees });
+      if (value <= 0n)
+        throw new TradeError('insufficient_funds', 'Too little left to pay a higher fee.');
+      tx = { ...sent.tx, value };
+    }
     const vctx = this.validationCtx(chain, sent.from, own, {
       token: sent.token,
       fundingAsset: sent.fundingAsset,
       maxApproval: sent.maxApproval,
-      maxValue: nativeUsd ? this.usdToWei(gs.maxUsdPerTx, nativeUsd) : tx.value,
+      // A sweep was let through for its full amount; its replacement sends less.
+      maxValue: resweep
+        ? tx.value
+        : nativeUsd
+          ? this.usdToWei(gs.maxUsdPerTx, nativeUsd)
+          : tx.value,
       // A replayed router call keeps its original deadline; allow it while still valid.
       nowS: Math.floor(this.d.now() / 1000),
     });
@@ -858,6 +885,7 @@ export class EngineCore {
     this.readAhead.moved(chain.id, sent.from);
     st.sent.set(idx, { ...sent, tx, gas, fees });
     leg.hash = hash;
+    if (resweep) leg.amountIn = tx.value.toString();
     if (mode === 'cancel') leg.kind = 'cancel';
     delete leg.error;
     this.update(st);

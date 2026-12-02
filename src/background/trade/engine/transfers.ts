@@ -8,15 +8,17 @@ import {
   type Address,
   type PublicClient,
 } from 'viem';
+import type { ChainConfig } from '../../../shared/chains';
 import type { TicketLeg, TradeTicket } from '../../../shared/panel';
 import { sanitizeLabel } from '../../../shared/sanitize';
-import { effectivePreset } from '../../../shared/settings/defaults';
+import { effectivePreset, type ChainSettings } from '../../../shared/settings/defaults';
 import { hasEvm, type EvmAccount } from '../../../shared/wallet';
 import { erc20Abi } from '../../chain/abis';
-import { staticGas } from '../fees';
+import { staticGas, type Fees } from '../fees';
 import type { Routed } from '../routing';
+import { planSweep, type Sweep } from '../sweep';
 import type { TxDraft } from '../types';
-import { type EngineCore, type EngineDeps, TradeError } from './core';
+import { type EngineCore, type EngineDeps, TradeError, shortErr } from './core';
 
 /** Whether an address holds code, and its symbol when that code is a token's. */
 export async function contractAt(
@@ -57,10 +59,9 @@ export class TransferFlow {
     const { chain, cs, ctx } = await this.core.context(req.chainId);
     const [w] = await this.core.wallets([req.walletId]);
     const wallet = w as EvmAccount;
-    const fees = await this.d.fees.fees(chain, ctx.client, effectivePreset(cs), this.d.now());
-    const gas = staticGas(chain, req.token ? 'tokenTransfer' : 'transfer');
-    const feeWei = gas * fees.maxFeePerGas;
     if (req.token) {
+      const fees = await this.d.fees.fees(chain, ctx.client, effectivePreset(cs), this.d.now());
+      const feeWei = staticGas(chain, 'tokenTransfer') * fees.maxFeePerGas;
       const bal = await ctx.client.readContract({
         address: req.token,
         abi: erc20Abi,
@@ -69,10 +70,25 @@ export class TransferFlow {
       });
       return { feeWei: feeWei.toString(), maxAmount: bal.toString() };
     }
-    const bal = await ctx.client.getBalance({ address: wallet.address });
-    // Leave 2x the fee so a base-fee rise between now and sending cannot strand it.
-    const max = bal - feeWei * 2n;
-    return { feeWei: feeWei.toString(), maxAmount: (max > 0n ? max : 0n).toString() };
+    // The whole balance less the fee of sending it all. Max sends with `all`, and the send
+    // works it out again for the real recipient and the balance at that moment.
+    const plan = await this.sweep(chain, cs, ctx.client, wallet.address, wallet.address);
+    return {
+      feeWei: (plan.gas * plan.fees.maxFeePerGas + plan.l1Fee).toString(),
+      maxAmount: (plan.value > 0n ? plan.value : 0n).toString(),
+    };
+  }
+
+  /** What sending all of a wallet's native balance delivers, with its exact fee. */
+  private async sweep(
+    chain: ChainConfig,
+    cs: ChainSettings,
+    client: PublicClient,
+    from: Address,
+    to: Address,
+  ): Promise<Sweep> {
+    const baseFee = await this.d.fees.baseFee(chain, client, this.d.now());
+    return planSweep({ chain, client, from, to, baseFee, preset: effectivePreset(cs) });
   }
 
   /** Facts about a typed recipient, shown as checks in the Send form. */
@@ -100,7 +116,8 @@ export class TransferFlow {
   /**
    * Sends native or an ERC-20 to an outside address typed in the popup. Not reachable
    * from the trading panel. Above the confirmation threshold (or when the value is
-   * unknown) the password is required again.
+   * unknown) the password is required again. `all` (Max on native) sends the whole
+   * balance less its exact fee, worked out here rather than taken from `amount`.
    */
   async send(req: {
     chainId: number;
@@ -108,6 +125,7 @@ export class TransferFlow {
     to: Address;
     token?: Address | undefined;
     amount: string;
+    all?: boolean | undefined;
     password?: string | undefined;
   }): Promise<TradeTicket> {
     const startedAt = this.d.now();
@@ -119,6 +137,8 @@ export class TransferFlow {
     let value: bigint;
     let usd: number | null;
     let decimals: number | undefined;
+    /** Native only: signed with the sweep's gas and fees, to the wei. */
+    let exact: { gas: bigint; fees: Fees; sweep: boolean } | undefined;
     if (req.token) {
       const d = await this.core.decimalsOf(ctx, req.token);
       if (d === null) throw new TradeError('not_found', 'Not a token on this chain.');
@@ -129,7 +149,18 @@ export class TransferFlow {
         .catch(() => [] as Routed[]);
       usd = route && nativeUsd !== null ? Number(formatEther(route.out)) * nativeUsd : null;
     } else {
-      value = parseEther(req.amount);
+      const plan = await this.sweep(chain, cs, ctx.client, wallet.address, req.to);
+      if (req.all && plan.value <= 0n)
+        throw new TradeError('insufficient_funds', 'The balance does not cover the fee.');
+      value = req.all ? plan.value : parseEther(req.amount);
+      if (value > plan.value)
+        throw new TradeError('insufficient_funds', 'Amount plus fee is more than the balance.');
+      // A typed amount keeps the usual fee and its reserve (simulated limit + 30%) when the
+      // balance allows; one too close to the whole balance goes out at the sweep's fee.
+      const fees = await this.d.fees.fees(chain, ctx.client, effectivePreset(cs), this.d.now());
+      const usual = ((plan.estimate * 13n) / 10n) * fees.maxFeePerGas + plan.l1Fee;
+      if (req.all || value + usual > plan.balance)
+        exact = { gas: plan.gas, fees: plan.fees, sweep: !!req.all };
       usd = nativeUsd !== null ? Number(formatEther(value)) * nativeUsd : null;
     }
     if (value <= 0n) throw new TradeError('insufficient_funds', 'Amount too small.');
@@ -140,11 +171,10 @@ export class TransferFlow {
       await this.d.vault.verifyPassword(req.password);
     }
 
-    const fees = await this.d.fees.fees(chain, ctx.client, effectivePreset(cs), this.d.now());
-    const nativeBal = await ctx.client.getBalance({ address: wallet.address });
-    const feeReserve =
-      staticGas(chain, req.token ? 'tokenTransfer' : 'transfer') * fees.maxFeePerGas;
     if (req.token) {
+      const fees = await this.d.fees.fees(chain, ctx.client, effectivePreset(cs), this.d.now());
+      const nativeBal = await ctx.client.getBalance({ address: wallet.address });
+      const feeReserve = staticGas(chain, 'tokenTransfer') * fees.maxFeePerGas;
       const bal = await ctx.client.readContract({
         address: req.token,
         abi: erc20Abi,
@@ -157,8 +187,6 @@ export class TransferFlow {
           'insufficient_funds',
           `Not enough ${chain.nativeCurrency.symbol} for the fee.`,
         );
-    } else if (nativeBal < value + feeReserve) {
-      throw new TradeError('insufficient_funds', 'Amount plus fee is more than the balance.');
     }
 
     const symbol = req.token ? await this.core.symbolOf(ctx, req.token) : undefined;
@@ -208,8 +236,10 @@ export class TransferFlow {
       tx,
       vctx,
       kind: req.token ? 'tokenTransfer' : 'transfer',
-      // Catches tokens that cannot be moved (paused, blacklisted) before signing.
-      simulate: true,
+      // Catches tokens that cannot be moved (paused, blacklisted) before signing. An exact
+      // send was estimated already, by the plan.
+      simulate: !exact,
+      ...(exact ? { exact } : {}),
     });
     this.core.update(st);
     return structuredClone(st.ticket);
@@ -277,9 +307,6 @@ export class TransferFlow {
     if (!hub) throw new TradeError('not_found');
     const sources = (await this.core.wallets(req.walletIds)).filter((w) => w.id !== hub.id);
     const own = all.map((a) => a.address);
-    const preset = effectivePreset(cs);
-    const fees = await this.d.fees.fees(chain, ctx.client, preset, this.d.now());
-    const gas = staticGas(chain, 'transfer');
     const legs: TicketLeg[] = sources.map((w) => ({
       walletId: w.id,
       walletName: `${w.name} → ${hub.name}`,
@@ -291,9 +318,17 @@ export class TransferFlow {
       for (let i = 0; i < sources.length; i++) {
         const w = sources[i] as EvmAccount;
         const leg = st.ticket.legs[i] as TicketLeg;
-        const bal = await ctx.client.getBalance({ address: w.address }).catch(() => 0n);
-        // Keep 2x the max gas cost so a base-fee spike cannot make the transfer fail.
-        const value = bal - gas * fees.maxFeePerGas * 2n;
+        // The whole balance, less a fee worked out to the wei: nothing is left behind.
+        let plan: Sweep;
+        try {
+          plan = await this.sweep(chain, cs, ctx.client, w.address, hub.address);
+        } catch (e) {
+          leg.status = 'failed';
+          leg.error = shortErr(e);
+          this.core.update(st);
+          continue;
+        }
+        const { value } = plan;
         if (value <= 0n) {
           leg.status = 'skipped';
           leg.error = 'Nothing to collect';
@@ -312,6 +347,7 @@ export class TransferFlow {
           vctx,
           kind: 'transfer',
           simulate: false,
+          exact: { gas: plan.gas, fees: plan.fees, sweep: true },
         });
       }
     })();

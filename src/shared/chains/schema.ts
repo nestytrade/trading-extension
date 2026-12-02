@@ -88,6 +88,11 @@ export const ChainConfigSchema = z.object({
    * 'arbitrum': sequencer is first-come-first-served, priority fee is ignored.
    */
   feeModel: z.enum(['eip1559', 'arbitrum']),
+  /**
+   * 'op-stack': an L2 that charges an L1 data fee on top of gas, priced by the OP Stack fee
+   * oracle. Sending a wallet's whole balance has to leave it out of the amount too.
+   */
+  l1Fee: z.enum(['op-stack']).optional(),
   mev: z.discriminatedUnion('supported', [
     z.object({ supported: z.literal(true), defaultRpc: HttpsUrl.optional() }),
     z.object({ supported: z.literal(false), reason: z.string() }),

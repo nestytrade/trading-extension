@@ -65,6 +65,7 @@ export const base: ChainConfigInput = {
   wsUrl: 'wss://base-rpc.publicnode.com',
   explorer: { name: 'Basescan', url: 'https://basescan.org' },
   feeModel: 'eip1559',
+  l1Fee: 'op-stack',
   nestyRouter: NESTY_ROUTER,
   mev: {
     supported: false,
