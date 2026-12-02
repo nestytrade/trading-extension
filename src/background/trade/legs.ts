@@ -12,6 +12,16 @@ import { extraVenues } from './venues';
 
 const AMMS: Venue[] = [uniswapVenue, ...extraVenues];
 const LEG_TTL_MS = 10 * 60_000;
+/**
+ * How long a search that found no pool is kept. A pool read or quote the RPC refused looks
+ * the same as no pool here, so a later quote searches again: one refused burst must not
+ * leave every coin quoted in that asset without a route for ten minutes.
+ *
+ * Private RPC: Elysium's public RPC refuses calls past about fifteen a second per IP (429,
+ * "Rate Limit Exceeded"). A refused search kept KNTQ-quoted Montra coins on "No route" for
+ * ten minutes (seen 2026-12-02).
+ */
+const NO_LEG_TTL_MS = 20_000;
 const cache = new Map<string, { at: number; leg: PoolRef | null }>();
 
 function ammVenue(id: string): Venue | undefined {
@@ -21,7 +31,7 @@ function ammVenue(id: string): Venue | undefined {
 export async function findLeg(ctx: VenueCtx, asset: Address): Promise<PoolRef | null> {
   const key = `${ctx.chain.id}:${asset.toLowerCase()}`;
   const hit = cache.get(key);
-  if (hit && ctx.now() - hit.at < LEG_TTL_MS) return hit.leg;
+  if (hit && ctx.now() - hit.at < (hit.leg ? LEG_TTL_MS : NO_LEG_TTL_MS)) return hit.leg;
   const probe = parseUnits(ctx.chain.quickBuyAmounts[1] ?? '0.01', 18);
   const found = await Promise.all(
     AMMS.filter((v) => v.supports(ctx.chain.id)).map(async (v) => {
