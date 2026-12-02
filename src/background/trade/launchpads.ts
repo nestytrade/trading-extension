@@ -5,6 +5,7 @@ import {
   parseAbi,
   zeroAddress,
   type Address,
+  type Hex,
 } from 'viem';
 import { act as label } from './actions';
 import { erc20Abi } from '../chain/abis';
@@ -818,8 +819,15 @@ const ponsVenue: Venue = {
  * hook, its whole supply seeded as a single position. The hook takes the pool's fee (1 to
  * 10%, more on buys in an anti-snipe window) inside the swap, and the token itself has
  * no tax. Trades go through Montra's LaunchRouter: one exact-input swap with a minimum,
- * a recipient and a deadline, native HYPE sent as value, a sale approved to the router.
- * ABIs from Montra's published contracts; the flows were simulated against mainnet.
+ * a recipient and a deadline, native HYPE sent as value, an ERC-20 going in (a sale, or a
+ * quote asset) approved to the router.
+ *
+ * A coin launches against HYPE or against any ERC-20 Montra takes as its quote (KNTQ, its
+ * own MONTRA, tokenised stocks...), on either side of the key: the key is the hook's own
+ * record of the coin's pool. A coin quoted in an ERC-20 is funded through the best native
+ * ↔ quote pool (`legs.ts`), in one transaction through the Nesty Router where the chain
+ * has it, else as separate transactions. ABIs from Montra's published contracts; the
+ * flows were simulated against mainnet.
  */
 export const MONTRA_FACTORY: Address = '0x38D3ef3A06D18fA3286Fb5dEAfe611be725fcD15';
 export const MONTRA_ROUTER: Address = '0xc6E9a8E1a99023B67067B8A3605403b8d7B3A157';
@@ -843,45 +851,72 @@ const montraRouterAbi = parseAbi([
   'function quoteExactIn((address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) key, bool zeroForOne, uint128 amountIn) returns (uint256)',
   'function swapExactIn(((address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) key, bool zeroForOne, uint128 amountIn, uint128 minAmountOut, address recipient, uint256 deadline) s) payable returns (uint256)',
 ]);
+const montraHookAbi = parseAbi([
+  'function poolKey(bytes32 poolId) view returns ((address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks))',
+]);
 
 interface MontraPool {
+  /** The coin's pool as Montra's hook records it, proved by hashing it to the coin's pool id. */
   key: PoolKey;
+  /** Set for a coin quoted in an ERC-20: it trades in that asset, funded through `leg`. */
+  quote?: Address;
+  symbol?: string;
+  leg?: PoolRef;
 }
 
 const isMontraHook = (a: Address) => MONTRA_HOOKS.some((h) => isAddressEqual(h, a));
 
-const montraRule: ExtraContractRule = {
-  label: 'Montra router',
-  approvalSpender: true,
-  validate(tx, ctx) {
-    let call;
-    try {
-      call = decodeFunctionData({ abi: montraRouterAbi, data: tx.data });
-    } catch {
-      return [label('Montra call', 'Unknown function')];
-    }
-    if (call.functionName !== 'swapExactIn')
-      return [label(`Montra ${call.functionName}`, 'Not a trade')];
-    const [s] = call.args;
-    const buy = s.zeroForOne;
-    const l = buy ? 'Montra buy' : 'Montra sell';
-    if (!isMontraHook(s.key.hooks)) return [label(l, 'Not a Montra pool')];
-    if (!isAddressEqual(s.key.currency0, zeroAddress))
-      return [label(l, 'Pool is not paired with native')];
-    if (ctx.token && !isAddressEqual(s.key.currency1, ctx.token))
-      return [label(l, 'Pool is not the token being traded')];
-    if (!isOwn(ctx, s.recipient)) return [label(l, 'Recipient is not one of your wallets')];
-    if (s.minAmountOut === 0n) return [label(l, 'No minimum output (no slippage protection)')];
-    if (s.deadline < BigInt(ctx.nowS) || s.deadline > BigInt(ctx.nowS + MAX_DEADLINE_S))
-      return [label(l, 'Deadline out of range')];
-    if (buy && tx.value !== s.amountIn) return [label(l, 'Value does not match input')];
-    if (!buy && tx.value !== 0n) return [label(l, 'Sell must not carry native value')];
-    return [label(l)];
-  },
-};
+/** The key's other currency: native HYPE (address 0, always currency0) or an ERC-20. */
+function montraQuoteOf(key: PoolKey, token: Address): Address {
+  return isAddressEqual(key.currency0, token) ? key.currency1 : key.currency0;
+}
 
-function montraSwap(ref: PoolRef, zeroForOne: boolean, p: BuyParams): TxDraft {
+/** A buy swaps the quote side of the key for the coin; a sell goes the other way. */
+function montraZeroForOne(key: PoolKey, token: Address, side: Side): boolean {
+  const coinIs0 = isAddressEqual(key.currency0, token);
+  return side === 'buy' ? !coinIs0 : coinIs0;
+}
+
+/**
+ * Trades on exactly this coin's pool, either way. HYPE goes in as value on a buy of a
+ * HYPE-quoted coin and nowhere else: an ERC-20 going in is pulled by the router.
+ */
+function montraRule(key: PoolKey, token: Address): ExtraContractRule {
+  const id = poolIdOf(key);
+  const nativeQuote = isAddressEqual(montraQuoteOf(key, token), zeroAddress);
+  return {
+    label: 'Montra router',
+    approvalSpender: true,
+    validate(tx, ctx) {
+      let call;
+      try {
+        call = decodeFunctionData({ abi: montraRouterAbi, data: tx.data });
+      } catch {
+        return [label('Montra call', 'Unknown function')];
+      }
+      if (call.functionName !== 'swapExactIn')
+        return [label(`Montra ${call.functionName}`, 'Not a trade')];
+      const [s] = call.args;
+      const buy = s.zeroForOne === montraZeroForOne(key, token, 'buy');
+      const l = buy ? 'Montra buy' : 'Montra sell';
+      if (!isMontraHook(s.key.hooks) || poolIdOf(s.key) !== id)
+        return [label(l, "Not the token's Montra pool")];
+      if (ctx.token && !isAddressEqual(token, ctx.token))
+        return [label(l, 'Pool is not the token being traded')];
+      if (!isOwn(ctx, s.recipient)) return [label(l, 'Recipient is not one of your wallets')];
+      if (s.minAmountOut === 0n) return [label(l, 'No minimum output (no slippage protection)')];
+      if (s.deadline < BigInt(ctx.nowS) || s.deadline > BigInt(ctx.nowS + MAX_DEADLINE_S))
+        return [label(l, 'Deadline out of range')];
+      if (tx.value !== (buy && nativeQuote ? s.amountIn : 0n))
+        return [label(l, buy ? 'Value does not match input' : 'Sell must not carry native value')];
+      return [label(l)];
+    },
+  };
+}
+
+function montraSwap(ref: PoolRef, side: Side, p: BuyParams): TxDraft {
   const { key } = ref.data as MontraPool;
+  const native = isAddressEqual(montraQuoteOf(key, ref.token), zeroAddress);
   return {
     to: MONTRA_ROUTER,
     data: encodeFunctionData({
@@ -890,7 +925,7 @@ function montraSwap(ref: PoolRef, zeroForOne: boolean, p: BuyParams): TxDraft {
       args: [
         {
           key,
-          zeroForOne,
+          zeroForOne: montraZeroForOne(key, ref.token, side),
           amountIn: p.amountIn,
           minAmountOut: p.minOut,
           recipient: p.wallet,
@@ -898,8 +933,68 @@ function montraSwap(ref: PoolRef, zeroForOne: boolean, p: BuyParams): TxDraft {
         },
       ],
     }),
-    value: zeroForOne ? p.amountIn : 0n,
+    value: side === 'buy' && native ? p.amountIn : 0n,
   };
+}
+
+/**
+ * The coin's pool key, from the hook's own record: it must hash to the coin's pool id,
+ * hold the coin and carry that hook. Montra's first launches were all quoted in HYPE, so
+ * when the hook cannot say, a HYPE key is still found by its tick spacing.
+ */
+async function montraKey(
+  ctx: VenueCtx,
+  token: Address,
+  hook: Address,
+  poolId: Hex,
+): Promise<PoolKey | null> {
+  const k = await ctx.client
+    .readContract({ address: hook, abi: montraHookAbi, functionName: 'poolKey', args: [poolId] })
+    .catch(() => null);
+  if (k) {
+    const key: PoolKey = { ...k };
+    const holds = isAddressEqual(key.currency0, token) || isAddressEqual(key.currency1, token);
+    if (holds && isAddressEqual(key.hooks, hook) && poolIdOf(key) === poolId) return key;
+  }
+  const spaced = MONTRA_SPACINGS.map((tickSpacing): PoolKey => ({
+    currency0: zeroAddress,
+    currency1: token,
+    fee: MONTRA_FEE,
+    tickSpacing,
+    hooks: hook,
+  }));
+  return spaced.find((s) => poolIdOf(s) === poolId) ?? null;
+}
+
+/** Pool-only quotes, in the coin's own quote asset (HYPE, or the ERC-20). */
+async function montraQuote(
+  ctx: VenueCtx,
+  ref: PoolRef,
+  side: Side,
+  amounts: readonly bigint[],
+): Promise<(bigint | null)[]> {
+  const { key } = ref.data as MontraPool;
+  const usable = amounts.map((a) => a > 0n && a <= MAX_UINT128);
+  const asked = amounts.filter((_, i) => usable[i]);
+  if (asked.length === 0) return amounts.map(() => null);
+  const zeroForOne = montraZeroForOne(key, ref.token, side);
+  // quoteExactIn runs the swap inside the PoolManager and undoes it: not a view, so an
+  // eth_call. Its answer is what swapExactIn then pays, every fee included.
+  const r = await ctx.client.multicall({
+    allowFailure: true,
+    contracts: asked.map((a) => ({
+      address: MONTRA_ROUTER,
+      abi: montraRouterAbi,
+      functionName: 'quoteExactIn' as const,
+      args: [key, zeroForOne, a] as const,
+    })),
+  });
+  let next = 0;
+  return usable.map((ok) => {
+    if (!ok) return null;
+    const x = r[next++];
+    return x?.status === 'success' ? x.result : null;
+  });
 }
 
 export const montraVenue: Venue = {
@@ -919,48 +1014,45 @@ export const montraVenue: Venue = {
       return [];
     if (typeof hook !== 'string' || !isMontraHook(hook as Address)) return [];
     if (typeof poolId !== 'string') return [];
-    // Native-quoted pools only: HYPE (address 0) is always currency0, and the key is
-    // proved by hashing it to the token's own pool id. A pool quoted in KNTQ would need
-    // a native ↔ KNTQ leg, and Elysium's deep ones are v4 pools, which legs leave out.
-    const key = MONTRA_SPACINGS.map((tickSpacing): PoolKey => ({
-      currency0: zeroAddress,
-      currency1: token,
-      fee: MONTRA_FEE,
-      tickSpacing,
-      hooks: hook as Address,
-    })).find((k) => poolIdOf(k) === poolId.toLowerCase());
+    const id = poolId.toLowerCase() as Hex;
+    const key = await montraKey(ctx, token, hook as Address, id);
     if (!key) return [];
-    const data: MontraPool = { key };
+    const base = { venueId: 'montra', id: `montra:${id}`, token };
+    const quote = montraQuoteOf(key, token);
+    if (isAddressEqual(quote, zeroAddress))
+      return [{ ...base, label: 'Montra', data: { key } satisfies MontraPool }];
+    // Quoted in an ERC-20 (KNTQ, MONTRA, a tokenised stock...): reached from HYPE through
+    // the best HYPE ↔ quote pool. A quote with no such pool leaves the coin without a route.
+    const leg = await findLeg(ctx, quote);
+    if (!leg) return [];
+    const symbol = await symbolOf(ctx, quote);
     return [
-      { venueId: 'montra', id: `montra:${poolId.toLowerCase()}`, label: 'Montra', token, data },
+      {
+        ...base,
+        label: `Montra via ${symbol}`,
+        data: { key, quote, symbol, leg } satisfies MontraPool,
+      },
     ];
   },
-  async quote(ctx, ref, side, amounts) {
-    const { key } = ref.data as MontraPool;
-    const usable = amounts.map((a) => a > 0n && a <= MAX_UINT128);
-    const asked = amounts.filter((_, i) => usable[i]);
-    if (asked.length === 0) return amounts.map(() => null);
-    // quoteExactIn runs the swap inside the PoolManager and undoes it: not a view, so an
-    // eth_call. Its answer is what swapExactIn then pays, every fee included.
-    const r = await ctx.client.multicall({
-      allowFailure: true,
-      contracts: asked.map((a) => ({
-        address: MONTRA_ROUTER,
-        abi: montraRouterAbi,
-        functionName: 'quoteExactIn' as const,
-        args: [key, side === 'buy', a] as const,
-      })),
-    });
-    let next = 0;
-    return usable.map((ok) => {
-      if (!ok) return null;
-      const x = r[next++];
-      return x?.status === 'success' ? x.result : null;
-    });
+  quote(ctx, ref, side, amounts) {
+    const { leg } = ref.data as MontraPool;
+    const own = (s: Side, a: readonly bigint[]) => montraQuote(ctx, ref, s, a);
+    return leg ? fundedQuote(ctx, leg, own, side, amounts) : own(side, amounts);
   },
-  buildBuy: (_ctx, ref, p) => montraSwap(ref, true, p),
-  buildSell: (_ctx, ref, p) => montraSwap(ref, false, p),
+  // On a funded pool, amounts are in the quote asset (buy) or tokens (sell).
+  buildBuy: (_ctx, ref, p) => montraSwap(ref, 'buy', p),
+  buildSell: (_ctx, ref, p) => montraSwap(ref, 'sell', p),
   sellApproval: () => ({ spender: MONTRA_ROUTER, viaPermit2: false, router: MONTRA_ROUTER }),
+  funding(_ctx, ref): Funding | undefined {
+    const { quote, symbol, leg } = ref.data as MontraPool;
+    if (!quote || !leg) return undefined;
+    return {
+      asset: quote,
+      symbol: symbol ?? 'quote',
+      leg,
+      quoteAsset: (ctx, side, amounts) => montraQuote(ctx, ref, side, amounts),
+    };
+  },
   async venueTax(ctx, ref) {
     // The token reads its pool's rates in basis points, rounded up: a buy's is higher
     // inside an anti-snipe window. The protocol's part is in both, as terminals show it.
@@ -974,7 +1066,7 @@ export const montraVenue: Venue = {
     return { buyBps: Number(buy), sellBps: Number(sell) };
   },
   untaxedTransfers: true,
-  poolRules: () => [[MONTRA_ROUTER, montraRule]],
+  poolRules: (_ctx, ref) => [[MONTRA_ROUTER, montraRule((ref.data as MontraPool).key, ref.token)]],
 };
 
 export const launchpadVenues: Venue[] = [

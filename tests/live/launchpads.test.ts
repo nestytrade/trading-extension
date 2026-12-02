@@ -2,7 +2,6 @@ import { encodeFunctionData, maxUint256, parseEther, type Address } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { describe, expect, it } from 'vitest';
 import { erc20Abi } from '../../src/background/chain/abis';
-import { ClientPool } from '../../src/background/chain/client';
 import { launchpadVenues } from '../../src/background/trade/launchpads';
 import { Routing } from '../../src/background/trade/routing';
 import type { TxDraft, Venue, VenueCtx } from '../../src/background/trade/types';
@@ -11,12 +10,13 @@ import { uniswapVenue } from '../../src/background/trade/uniswap/venue';
 import { extraVenues, venueRules } from '../../src/background/trade/venues';
 import { validateTx, type ValidationContext } from '../../src/background/trade/validator';
 import { getChain } from '../../src/shared/chains';
+import { pacedPool } from './paced';
 
 /**
  * Curve tokens graduate quickly, so these tests pick live candidates at run time and
  * skip (not fail) when none is still on its curve.
  */
-const pool = new ClientPool();
+const pool = pacedPool();
 
 async function roundTrip(
   venueId: string,
@@ -168,11 +168,13 @@ describe('launchpad curves round trip (mainnet simulation, no funds)', () => {
     expect(r.statuses, JSON.stringify(r)).toEqual(['success', 'success', 'success']);
   });
 
-  it('Montra (Elysium): a KNTQ-quoted pool is left out', async () => {
+  it('Montra (Elysium): a KNTQ-quoted coin is funded through a HYPE ↔ KNTQ pool', async () => {
     const venue = launchpadVenues.find((v) => v.id === 'montra') as Venue;
     const chain = getChain(99901)!;
     const ctx: VenueCtx = { chain, client: pool.get(chain), now: Date.now };
-    expect(await venue.discover(ctx, '0x547a2a9c5af6e4372ead794e80eaf3f42dbbaaac')).toEqual([]);
+    const [ref] = await venue.discover(ctx, '0x547a2a9c5af6e4372ead794e80eaf3f42dbbaaac');
+    expect(ref?.label).toBe('Montra via KNTQ');
+    expect(venue.funding?.(ctx, ref!)?.asset).toBe('0xe45a355d9e9cAd2aD85F2d03E3eE3102A036acF0');
   });
 });
 
@@ -282,6 +284,17 @@ describe('curves quoted in an ERC-20, without the router (mainnet simulation, no
       'pons',
       parseEther('0.002'),
     );
+    if (!r) return t.skip();
+    expect(r).toEqual(Array(5).fill('success'));
+  });
+
+  // Montra coins launched against an ERC-20, each reached through a Uniswap v4 pool.
+  it.for([
+    ['KNTQ', '0x4888cd903c91Da581C82147Ff3C80aDDBc7c2eC8'],
+    ['MONTRA', '0x92Fc0cFC4F262B50faA138e01457Ee3977BCf50A'],
+    ['EQSPCX (through USDC)', '0xEa5C09132eFf16C2d14efA5E2231314d5bf6187c'],
+  ] as const)('Montra quoted in %s (Elysium)', { timeout: 300_000 }, async ([, token], t) => {
+    const r = await fundedRoundTrip(99901, token, 'montra', parseEther('0.05'));
     if (!r) return t.skip();
     expect(r).toEqual(Array(5).fill('success'));
   });

@@ -67,9 +67,16 @@ export interface TransferPermit {
 
 // ── step builders ────────────────────────────────────────────────────────────
 
-/** Amount the builders are called with; where it lands in the calldata is the injection offset. */
-const SENTINEL = 0xce1e7ace1e7ace1e7ace1e7ace1e7ace1e7ace1e7ace1e7ace1e7ace1e7ace1en;
-const SENTINEL_WORD = SENTINEL.toString(16).padStart(64, '0');
+/**
+ * Amounts the builders are called with; where one lands in the calldata is the injection
+ * offset. The narrow one is for an amount typed below uint256 (Montra's uint128), which
+ * the wide one overflows. The router writes a whole word either way: a real balance's
+ * upper bits are zero.
+ */
+const SENTINELS = [
+  0xce1e7ace1e7ace1e7ace1e7ace1e7ace1e7ace1e7ace1e7ace1e7ace1e7ace1en,
+  0xce1e7ace1e7ace1e7ace1e7ace1e7acen,
+];
 
 function plain(tx: TxDraft): RouterCall {
   return {
@@ -91,19 +98,27 @@ export function injected(
   build: (amount: bigint) => TxDraft,
   spender: Address = zeroAddress,
 ): RouterCall {
-  const tx = build(SENTINEL);
-  const hex = tx.data.slice(2).toLowerCase();
-  const at = hex.indexOf(SENTINEL_WORD);
-  if (at < 0 || at % 2 !== 0 || hex.indexOf(SENTINEL_WORD, at + 1) >= 0 || tx.value === SENTINEL)
-    throw new Error('Cannot place the amount in this call');
-  return {
-    target: tx.to,
-    value: tx.value,
-    data: `0x${hex.slice(0, at)}${'0'.repeat(64)}${hex.slice(at + 64)}`,
-    injectToken: token,
-    injectOffset: BigInt(at / 2),
-    spender,
-  };
+  for (const sentinel of SENTINELS) {
+    let tx: TxDraft;
+    try {
+      tx = build(sentinel);
+    } catch {
+      continue; // e.g. too wide for the amount's type: the next, narrower one
+    }
+    const word = sentinel.toString(16).padStart(64, '0');
+    const hex = tx.data.slice(2).toLowerCase();
+    const at = hex.indexOf(word);
+    if (at < 0 || at % 2 !== 0 || hex.indexOf(word, at + 1) >= 0 || tx.value === sentinel) break;
+    return {
+      target: tx.to,
+      value: tx.value,
+      data: `0x${hex.slice(0, at)}${'0'.repeat(64)}${hex.slice(at + 64)}`,
+      injectToken: token,
+      injectOffset: BigInt(at / 2),
+      spender,
+    };
+  }
+  throw new Error('Cannot place the amount in this call');
 }
 
 /** Sends the router's whole balance of `token` to `to` (the contract the next step calls). */

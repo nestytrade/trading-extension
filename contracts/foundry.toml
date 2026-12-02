@@ -16,3 +16,5 @@ ethereum = "${ETHEREUM_RPC_URL}"
 base = "${BASE_RPC_URL}"
 bsc = "${BSC_RPC_URL}"
 robinhood = "${ROBINHOOD_RPC_URL}"
+# Kinetiq's public RPC (no key); it refuses bursts, which a deploy does not make.
+elysium = "https://rpc.elysium.kinetiq.xyz"

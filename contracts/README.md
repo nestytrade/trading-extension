@@ -116,7 +116,7 @@ chain:
 These hold only for the current source and `foundry.toml` settings. Any change (an audit
 fix included) gives a new address: rerun `predict()` and use that one. The deployer and
 Permit2 were checked present on Base, BSC and Robinhood Chain (dry runs, 2026-10-28;
-about 1.46M gas per deploy).
+about 1.46M gas per deploy) and on Elysium (2026-12-02).
 
 ```sh
 cd contracts
@@ -126,16 +126,16 @@ forge script script/DeployRouter.s.sol --rpc-url base --broadcast --interactives
 ```
 
 `--rpc-url` takes the names in `foundry.toml` (`ethereum`, `base`, `bsc`, `robinhood`,
-read from `ETHEREUM_RPC_URL`, `BASE_RPC_URL`, `BSC_RPC_URL`, `ROBINHOOD_RPC_URL`). `--interactives 1` asks for the
+read from `ETHEREUM_RPC_URL`, `BASE_RPC_URL`, `BSC_RPC_URL`, `ROBINHOOD_RPC_URL`; `elysium`, Kinetiq's public RPC, needs none). `--interactives 1` asks for the
 deploying key in the terminal, so it never lands in a file or the shell history; use a
 fresh wallet holding only gas. `--verify` needs the explorer's API key
 (`ETHERSCAN_API_KEY`); Robinhood Chain's Blockscout takes `--verifier blockscout
---verifier-url https://robinhoodchain.blockscout.com/api/`. Running it again on a chain
+--verifier-url https://robinhoodchain.blockscout.com/api/`, and Elysium `--verifier sourcify` (no key). Running it again on a chain
 where the router already exists does nothing. Afterwards, set `nestyRouter` to the
 address for that chain in `src/shared/chains/definitions.ts`.
 
-Deployed (2026-10-28, from the current source; **not audited, not enabled in the
-extension**):
+Deployed from the current source (**not audited**): the first four on 2026-10-28, Elysium on
+2026-12-02. Each has `nestyRouter` set in `src/shared/chains/definitions.ts`.
 
 | Chain           | Deploy transaction                                                   |
 | --------------- | -------------------------------------------------------------------- |
@@ -143,10 +143,12 @@ extension**):
 | Base            | `0x6841787e5989bc27131242149a2f9ac4e11d059745bae8182402b890ae365de0` |
 | BNB Smart Chain | `0x60cf5314e46ae66ee20d2c9ce21bdc7c7c3a1e164d92cf7faf18342a14869312` |
 | Robinhood Chain | `0xcf79007c8a05bea3268bc866c02c1e2101c39ea1f6e1a9d5aaa582f8d9551b2d` |
+| Elysium         | `0xe5fd62d2eeb9cbac8bb9a039976f269515a0528c3ec166fab07063277c761f6d` |
 
 The source is verified (2026-11-05) as `src/NestyRouter.sol:NestyRouter` on Etherscan,
 Basescan, BscScan and RobinScan, and on Sourcify for all four chains, so anyone can read
-the code they trade through. How it was done (one Etherscan key, `ETHERSCAN_API_KEY`,
+the code they trade through. Elysium's went to Sourcify with its deploy (`--verify
+--verifier sourcify`; a full runtime match, 2026-12-02). How the four were done (one Etherscan key, `ETHERSCAN_API_KEY`,
 covers Ethereum, Base and BSC; forge also submits each to Sourcify):
 
 ```sh

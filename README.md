@@ -399,8 +399,9 @@ very thin markets. Receipt tracking stops if the browser closes; check the explo
   whose only stable pool is on a DEX without a native/stable pool there is not reached.
   On Uniswap the native/stable leg is a v3 pool.
 - Curves quoted in an ERC-20 the launchpad cannot buy with native (Virtuals in VIRTUAL,
-  Flap curves without native swap such as PEPE quotes, Pons curves in USDG) are funded
-  through the best native ↔ asset pool. Until the Nesty Router (`contracts/`) is
+  Flap curves without native swap such as PEPE quotes, Pons curves in USDG), and Montra
+  coins launched against a token (KNTQ, MONTRA, tokenised stocks), are funded through the
+  best native ↔ asset pool, directly or through a stablecoin. Until the Nesty Router (`contracts/`) is
   audited and deployed on a chain, a buy is three transactions (native → asset,
   approval once, curve buy) and a sell ends with asset → native; with it, each is one
   transaction. four.meme tokens quoted in BEP-20 use four.meme's own helper and are

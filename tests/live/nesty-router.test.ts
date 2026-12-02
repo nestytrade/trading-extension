@@ -4,6 +4,7 @@ import {
   encodeAbiParameters,
   encodeFunctionData,
   maxUint256,
+  numberToHex,
   parseAbi,
   parseEther,
   type Address,
@@ -12,7 +13,6 @@ import {
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { describe, expect, it } from 'vitest';
 import { erc20Abi } from '../../src/background/chain/abis';
-import { ClientPool } from '../../src/background/chain/client';
 import {
   ROUTER_NATIVE,
   TRANSFER_PERMIT_TYPES,
@@ -36,6 +36,7 @@ import { uniswapVenue } from '../../src/background/trade/uniswap/venue';
 import { extraVenues, venueRules } from '../../src/background/trade/venues';
 import { validateTx, type ValidationContext } from '../../src/background/trade/validator';
 import { getChain, type ChainConfig } from '../../src/shared/chains';
+import { pacedPool } from './paced';
 
 /**
  * The extension's Nesty Router transactions, simulated against mainnet state on the
@@ -51,7 +52,7 @@ const artifacts = import.meta.glob('../../contracts/out/NestyRouter.sol/NestyRou
 const creation = Object.values(artifacts)[0]?.bytecode.object;
 
 const routing = new Routing([uniswapVenue, ...extraVenues, ...launchpadVenues]);
-const pool = new ClientPool();
+const pool = pacedPool();
 
 function setup(chainId: number) {
   const chain: ChainConfig = getChain(chainId)!;
@@ -72,11 +73,18 @@ async function routerCode(ctx: VenueCtx): Promise<Hex> {
   return data as Hex;
 }
 
-/** Buys with the router, then sells everything back, in one simulation. */
+/**
+ * Buys with the router, then sells everything back, in one simulation. On a chain the
+ * router is not deployed to yet, the compiled router is placed at its CREATE2 address (the
+ * same on every chain) for the simulation only.
+ */
 async function roundTrip(chainId: number, token: Address, venueId: string, eth: bigint) {
-  const { chain, ctx } = setup(chainId);
-  const ROUTER = chain.nestyRouter!;
-  expect(ROUTER, 'router configured').toBeTruthy();
+  const s = setup(chainId);
+  const configured = s.chain.nestyRouter;
+  const ROUTER = configured ?? getChain(8453)!.nestyRouter!;
+  expect(ROUTER, 'router address').toBeTruthy();
+  const chain: ChainConfig = { ...s.chain, nestyRouter: ROUTER };
+  const ctx: VenueCtx = { ...s.ctx, chain };
   const [route] = await routing.best(ctx, token, 'buy', [eth]);
   if (!route || route.venue.id !== venueId) return null;
   const funding = route.venue.funding?.(ctx, route.pool);
@@ -149,8 +157,16 @@ async function roundTrip(chainId: number, token: Address, venueId: string, eth: 
   expectValid(buy, vctx({}));
 
   // What is deployed is exactly the router built from contracts/ (Permit2 baked in).
-  expect(await ctx.client.getCode({ address: ROUTER })).toBe(await routerCode(ctx));
-  const overrides = [{ address: user.address, balance: parseEther('1') }];
+  const code = await routerCode(ctx);
+  const live = await ctx.client.getCode({ address: ROUTER });
+  if (configured || live) expect(live).toBe(code);
+  // Placed code skips the constructor: its one storage value, the lock in slot 0, starts at 1.
+  const word = (n: number) => numberToHex(n, { size: 32 });
+  const placed = { address: ROUTER, code, stateDiff: [{ slot: word(0), value: word(1) }] };
+  const overrides = [
+    { address: user.address, balance: parseEther('1') },
+    ...(live ? [] : [placed]),
+  ];
   const first = await ctx.client.simulateCalls({
     account: user.address,
     blockNumber: block.number,
@@ -294,4 +310,22 @@ describe.skipIf(!creation)('Nesty Router (simulated on mainnet state)', () => {
     expect(res.label).toBe('Pons curve via USDG');
     expect(res.out).toBeGreaterThan((res.eth * 85n) / 100n);
   });
+
+  // Montra coins launched against an ERC-20 (not deployed there yet: code placed for the run).
+  // Busy coins (thousands of swaps), so a sell has a market; EQSPCX's leg runs through USDC.
+  it.for([
+    ['KNTQ', '0x4888cd903c91Da581C82147Ff3C80aDDBc7c2eC8'],
+    ['MONTRA', '0x92Fc0cFC4F262B50faA138e01457Ee3977BCf50A'],
+    ['EQSPCX', '0xEa5C09132eFf16C2d14efA5E2231314d5bf6187c'],
+  ] as const)(
+    'Elysium: Montra coin quoted in %s, buy and sell in one transaction each',
+    { timeout: 300_000 },
+    async ([q, token], t) => {
+      const res = await roundTrip(99901, token, 'montra', parseEther('0.05'));
+      if (!res) return t.skip();
+      expect(res.label).toBe(`Montra via ${q}`);
+      // Pool and leg fees both ways (93–98% came back on 2026-12-02).
+      expect(res.out).toBeGreaterThan((res.eth * 85n) / 100n);
+    },
+  );
 });

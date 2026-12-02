@@ -939,7 +939,8 @@ function buildSell(ctx: VenueCtx, ref: PoolRef, p: SellParams): TxDraft {
 /**
  * Sells what was already transferred to the Universal Router (by the Nesty Router, which
  * cannot sign Permit2): its whole balance of the token → native, paid to `p.wallet`.
- * v2/v3 pools only, direct or through a v3 stable hop.
+ * Every pool discovery returns: v2, v3 and v4, direct or through a stable hop. A v4 pool
+ * is paid from that balance (SETTLE by the router) and swaps all of the credit it gives.
  */
 function buildSellPrefunded(
   ctx: VenueCtx,
@@ -949,36 +950,99 @@ function buildSellPrefunded(
   const pool = ref.data as UniPool;
   const weth = ctx.chain.wrappedNative;
   const token = ref.token;
-  let swap: Command;
-  if (pool.kind === 'v3') {
-    const first = { tokenIn: token, fee: pool.fee, tokenOut: pool.via?.stable ?? weth };
-    const hop =
-      pool.via && !pool.via.v4Key
-        ? [{ tokenIn: pool.via.stable, fee: pool.via.fee, tokenOut: weth }]
-        : [];
-    if (pool.via && hop.length === 0) return null;
-    swap = {
+  const via = pool.via;
+  const commands: Command[] = [];
+  /** The router's whole stable balance → wrapped native: the last leg, with the minimum. */
+  const fromStable = (v: Via): Command => ({
+    type: 'V3_SWAP_EXACT_IN',
+    recipient: ADDRESS_THIS,
+    amountIn: CONTRACT_BALANCE,
+    amountOutMin: p.minOut,
+    path: [{ tokenIn: v.stable, fee: v.fee, tokenOut: weth }],
+    payerIsUser: false,
+  });
+  let unwrap = true;
+  if (pool.kind === 'v4') {
+    const swap = (poolKey: PoolKey, zeroForOne: boolean, min: bigint): V4Action => ({
+      type: 'SWAP_EXACT_IN_SINGLE',
+      poolKey,
+      zeroForOne,
+      amountIn: OPEN_DELTA,
+      amountOutMinimum: min,
+      minHopPriceX36: 0n,
+      hookData: '0x',
+    });
+    const actions: V4Action[] = [
+      { type: 'SETTLE', currency: token, amount: CONTRACT_BALANCE, payerIsUser: false },
+    ];
+    const tokenIs0 = isAddressEqual(pool.key.currency0, token);
+    if (via?.v4Key) {
+      // token → hop asset → native, in one unlock.
+      actions.push(
+        swap(pool.key, tokenIs0, INNER_MIN),
+        swap(via.v4Key, !isAddressEqual(via.v4Key.currency0, NATIVE), p.minOut),
+        { type: 'TAKE', currency: NATIVE, recipient: p.wallet, amount: OPEN_DELTA },
+      );
+      unwrap = false;
+    } else if (via) {
+      // token → stable into the router, then all of it → wrapped native on the bridge.
+      actions.push(swap(pool.key, tokenIs0, INNER_MIN), {
+        type: 'TAKE',
+        currency: via.stable,
+        recipient: ADDRESS_THIS,
+        amount: OPEN_DELTA,
+      });
+    } else {
+      const native = isAddressEqual(pool.quote, NATIVE);
+      actions.push(
+        swap(pool.key, tokenIs0, p.minOut),
+        native
+          ? { type: 'TAKE', currency: NATIVE, recipient: p.wallet, amount: OPEN_DELTA }
+          : { type: 'TAKE', currency: weth, recipient: ADDRESS_THIS, amount: OPEN_DELTA },
+      );
+      unwrap = !native;
+    }
+    commands.push({ type: 'V4_SWAP', actions });
+    if (via && !via.v4Key) commands.push(fromStable(via));
+  } else if (via?.v4Key) {
+    // Discovery never pairs a v2/v3 pool with a v4 bridge.
+    return null;
+  } else if (pool.kind === 'v3') {
+    // One path: token (→ stable) → wrapped native.
+    commands.push({
       type: 'V3_SWAP_EXACT_IN',
       recipient: ADDRESS_THIS,
       amountIn: CONTRACT_BALANCE,
       amountOutMin: p.minOut,
-      path: [first, ...hop],
+      path: [
+        { tokenIn: token, fee: pool.fee, tokenOut: via?.stable ?? weth },
+        ...(via ? [{ tokenIn: via.stable, fee: via.fee, tokenOut: weth }] : []),
+      ],
       payerIsUser: false,
-    };
-  } else if (pool.kind === 'v2' && !pool.via) {
-    swap = {
+    });
+  } else if (via) {
+    commands.push(
+      {
+        type: 'V2_SWAP_EXACT_IN',
+        recipient: ADDRESS_THIS,
+        amountIn: CONTRACT_BALANCE,
+        amountOutMin: INNER_MIN,
+        path: [token, via.stable],
+        payerIsUser: false,
+      },
+      fromStable(via),
+    );
+  } else {
+    commands.push({
       type: 'V2_SWAP_EXACT_IN',
       recipient: ADDRESS_THIS,
       amountIn: CONTRACT_BALANCE,
       amountOutMin: p.minOut,
       path: [token, weth],
       payerIsUser: false,
-    };
-  } else return null;
-  const commands: Command[] = [
-    swap,
-    { type: 'UNWRAP_WETH', recipient: p.wallet, amountMin: p.minOut },
-  ];
+    });
+  }
+  if (unwrap) commands.push({ type: 'UNWRAP_WETH', recipient: p.wallet, amountMin: p.minOut });
   return {
     to: deployment(ctx.chain.id).universalRouter,
     data: encodeExecute(commands, p.deadline),

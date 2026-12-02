@@ -1,6 +1,7 @@
 import { parseUnits, type Address } from 'viem';
+import { legSupported } from './nesty-router';
 import type { PoolRef, Side, Venue, VenueCtx } from './types';
-import { uniswapVenue, type UniPool } from './uniswap/venue';
+import { uniswapVenue } from './uniswap/venue';
 import { extraVenues } from './venues';
 
 /**
@@ -17,17 +18,6 @@ function ammVenue(id: string): Venue | undefined {
   return AMMS.find((v) => v.id === id);
 }
 
-/**
- * Pools the Nesty Router can also sell into: allowance-based routers, or Uniswap pools
- * the Universal Router can swap from its own balance (see buildSellPrefunded).
- */
-function routerFriendly(ref: PoolRef): boolean {
-  if (ref.venueId !== uniswapVenue.id) return true;
-  const p = ref.data as UniPool;
-  if (p.kind === 'v4' || p.via?.v4Key) return false;
-  return !(p.kind === 'v2' && p.via);
-}
-
 export async function findLeg(ctx: VenueCtx, asset: Address): Promise<PoolRef | null> {
   const key = `${ctx.chain.id}:${asset.toLowerCase()}`;
   const hit = cache.get(key);
@@ -35,7 +25,11 @@ export async function findLeg(ctx: VenueCtx, asset: Address): Promise<PoolRef | 
   const probe = parseUnits(ctx.chain.quickBuyAmounts[1] ?? '0.01', 18);
   const found = await Promise.all(
     AMMS.filter((v) => v.supports(ctx.chain.id)).map(async (v) => {
-      const pools = (await v.discover(ctx, asset).catch(() => [])).filter(routerFriendly);
+      // Only pools the Nesty Router can also sell into (every Uniswap pool kind, and
+      // allowance-based routers), so a leg found here serves either way of trading.
+      const pools = (await v.discover(ctx, asset).catch(() => [])).filter((p) =>
+        legSupported(ctx, v, p),
+      );
       const outs = await Promise.all(
         pools.map((p) =>
           v.quote(ctx, p, 'buy', [probe]).then(

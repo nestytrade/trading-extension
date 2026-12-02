@@ -169,6 +169,7 @@ export const elysium: ChainConfigInput = {
   // Its pages sit at the root: /explorer/... only redirects there.
   explorer: { name: 'Elysium Explorer', url: 'https://elysium.kinetiq.xyz' },
   feeModel: 'eip1559',
+  nestyRouter: NESTY_ROUTER,
   mev: {
     supported: false,
     reason: 'Elysium is a rollup with one sequencer and no public mempool.',
