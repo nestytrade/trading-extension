@@ -27,7 +27,7 @@ account. Upload `pnpm zip:store`'s zip, never the normal build's.
 **Category:** Tools. **Language:** English.
 
 **Homepage URL:** `https://nesty.trade`. **Support URL:**
-`https://github.com/Nestydottrade/chrome-extension/issues`. Leave the official URL empty:
+`https://github.com/nestytrade/trading-extension/issues`. Leave the official URL empty:
 it needs the domain verified in Google Search Console.
 
 **Description:** plain text; the store keeps line breaks. The trading sites are three
@@ -110,7 +110,7 @@ carry them out) and, if the form counts data that never leaves the device,
 **Authentication information** (the password). Then the three certifications: Nesty sells
 no data, uses it only for its single purpose, and not for creditworthiness or lending.
 
-**Privacy policy URL:** `https://github.com/Nestydottrade/chrome-extension/blob/main/PRIVACY.md`.
+**Privacy policy URL:** `https://github.com/nestytrade/trading-extension/blob/main/PRIVACY.md`.
 A change shows there once it is pushed to `main`. The website's privacy page,
 `https://nesty.trade/#/privacy`, could be the URL instead; keep both texts saying the same.
 
