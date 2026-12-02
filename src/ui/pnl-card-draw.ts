@@ -62,7 +62,7 @@ const font = (weight: number, size: number, family = NUM) => `${weight} ${size}p
 export async function loadCardFonts(): Promise<void> {
   if (typeof document === 'undefined' || !('fonts' in document)) return;
   await Promise.all(
-    [font(700, 40), font(600, 28), font(400, 17, UI)].map((f) =>
+    [font(700, 40), font(600, 28), font(500, 21, UI)].map((f) =>
       document.fonts.load(f).catch(() => []),
     ),
   );
@@ -212,7 +212,7 @@ function drawTrail(ctx: CanvasRenderingContext2D, card: PnlCard, tone: string): 
   ctx.fill();
 
   // Each label on the side the line leaves free.
-  ctx.font = font(600, 17);
+  ctx.font = font(600, 20);
   ctx.fillStyle = INK.muted;
   ctx.textAlign = 'center';
   const next = pts[1] as { x: number; y: number };
@@ -316,7 +316,8 @@ export function drawPnlCard(ctx: CanvasRenderingContext2D, card: PnlCard, look: 
 
   drawTrail(ctx, card, tone);
 
-  // The footing: what was paid and fetched, the market cap, how long it was held.
+  // The footing: what was paid and fetched, the market cap, how long it was held. Its labels
+  // are 21px at 500: the card is shown about half size, where 17px at 400 looked faint.
   ctx.beginPath();
   ctx.moveTo(PAD_X, FOOT_LINE + 0.5);
   ctx.lineTo(CARD_W - PAD_X, FOOT_LINE + 0.5);
@@ -350,7 +351,7 @@ export function drawPnlCard(ctx: CanvasRenderingContext2D, card: PnlCard, look: 
   ];
   let x = PAD_X;
   for (const s of stats) {
-    ctx.font = font(400, 17, UI);
+    ctx.font = font(500, 21, UI);
     ctx.fillStyle = INK.muted;
     ctx.fillText(s.label, x, FOOT_BOTTOM - 44);
     const lw = ctx.measureText(s.label).width;
